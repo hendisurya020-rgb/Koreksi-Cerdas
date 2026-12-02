@@ -614,7 +614,7 @@
                         ADMIN UTAMA
                     </span>
                     <h3 class="text-base sm:text-lg font-extrabold text-slate-900 mt-1">Kontrol Kode Akses Per Guru</h3>
-                    <p class="text-xs text-slate-500">Setiap kode otomatis terkunci ke 1 HP/perangkat pertama saat dipakai login (tidak bisa di-share).</p>
+                    <p class="text-xs text-slate-500">Kode yang dibuat di sini otomatis memiliki <strong>Kode Aktivasi Lintas HP</strong> sehingga langsung bisa dipakai login di HP/perangkat lain tanpa perlu edit file.</p>
                 </div>
             </div>
 
@@ -633,12 +633,34 @@
                     </div>
                 </div>
                 <button type="button" onclick="createNewTeacherCode()" class="w-full rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs py-2.5 shadow-sm transition">
-                    + Buat Kode
-                </button>
-                <button type="button" onclick="copyCodesJsonForGithub()" class="w-full rounded-xl bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 font-bold text-xs py-2 transition">
-                    Salin JSON Kode untuk Sinkronisasi Perangkat Lain (codes.json)
+                    + Buat Kode & Salin Kode Aktivasi Lintas HP
                 </button>
             </div>
+
+            <!-- Pengaturan Sinkronisasi GitHub Otomatis (Opsional untuk Sinkron Cloud) -->
+            <details class="rounded-2xl border border-indigo-200 bg-indigo-50/60 p-3 text-xs">
+                <summary class="font-extrabold text-indigo-900 cursor-pointer select-none">
+                    Sinkronisasi Otomatis ke GitHub (codes.json) — Opsional
+                </summary>
+                <div class="mt-3 space-y-2.5">
+                    <p class="text-[11px] text-indigo-800 leading-relaxed">
+                        Isi sekali saja jika ingin setiap kode baru juga otomatis tersimpan ke repositori GitHub Anda sehingga kode pendek pun langsung dikenali semua HP tanpa token.
+                    </p>
+                    <div class="grid grid-cols-2 gap-2">
+                        <input id="gh-sync-owner" type="text" placeholder="Username GitHub (mis. budi)" class="rounded-xl border border-indigo-200 bg-white px-2.5 py-1.5 text-xs font-semibold" />
+                        <input id="gh-sync-repo" type="text" placeholder="Nama Repo (mis. koreksicerdas)" class="rounded-xl border border-indigo-200 bg-white px-2.5 py-1.5 text-xs font-semibold" />
+                    </div>
+                    <input id="gh-sync-token" type="password" placeholder="GitHub Personal Access Token (repo contents:write)" class="w-full rounded-xl border border-indigo-200 bg-white px-2.5 py-1.5 text-xs font-mono" />
+                    <div class="flex gap-2">
+                        <button type="button" onclick="saveAndPushGithubSync()" class="flex-1 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] py-2">
+                            Simpan & Push ke GitHub Sekarang
+                        </button>
+                        <button type="button" onclick="copyCodesJsonForGithub()" class="rounded-xl bg-white hover:bg-indigo-100 border border-indigo-200 text-indigo-800 font-bold text-[11px] px-3 py-2">
+                            Salin JSON
+                        </button>
+                    </div>
+                </div>
+            </details>
 
             <!-- Daftar Kode Guru Tersimpan -->
             <div id="admin-teacher-codes-list" class="space-y-2 max-h-60 overflow-y-auto pr-1"></div>
@@ -725,9 +747,142 @@
         const RECAP_ARCHIVE_STORAGE_KEY = "mhsd_koreksicerdas_recap_archive_v2";
         const TEACHER_CODES_DEDICATED_KEY = "mhsd_koreksicerdas_teacher_codes_perm_v2";
         const REMEMBER_LOGIN_SESSION_KEY = "mhsd_koreksicerdas_remember_login_v1";
+        const GITHUB_SYNC_CONFIG_KEY = "mhsd_koreksicerdas_gh_sync_v1";
         const REMOTE_CODES_JSON_URL = "./codes.json";
         const IDB_NAME = "mhsd_koreksicerdas_db";
         const IDB_STORE = "app_backups";
+
+        // Generator & Verifikator Token Lintas Perangkat (Berfungsi 100% di semua HP/browser tanpa server)
+        function computeActivationSignature(code, name) {
+            const secret = "MHSD_KC_2026_MY180991@_KEY";
+            const str = `${secret}|${code}|${name}`;
+            let h1 = 0xdeadbeef;
+            let h2 = 0x41c6ce57;
+            for (let i = 0; i < str.length; i++) {
+                const ch = str.charCodeAt(i);
+                h1 = Math.imul(h1 ^ ch, 2654435761);
+                h2 = Math.imul(h2 ^ ch, 1597334677);
+            }
+            h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+            h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+            return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36).toUpperCase().padStart(8, "0").slice(-8);
+        }
+
+        function buildPortableActivationToken(code, name) {
+            const cleanCode = String(code || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+            const cleanName = String(name || "GURU").trim().toUpperCase().replace(/[^A-Z0-9 ]/g, "").slice(0, 18) || "GURU";
+            const sig = computeActivationSignature(cleanCode, cleanName);
+            const payload = `${cleanCode}|${cleanName}|${sig}`;
+            const b64 = btoa(unescape(encodeURIComponent(payload))).replace(/=+$/, "");
+            return `KC-${b64}`;
+        }
+
+        function parsePortableActivationToken(rawInput) {
+            const trimmed = String(rawInput || "").trim();
+            if (!trimmed.toUpperCase().startsWith("KC-")) return null;
+            try {
+                const b64Part = trimmed.slice(3).replace(/\s+/g, "");
+                const padded = b64Part + "=".repeat((4 - (b64Part.length % 4)) % 4);
+                const decoded = decodeURIComponent(escape(atob(padded)));
+                const parts = decoded.split("|");
+                if (parts.length !== 3) return null;
+                const [code, name, sig] = parts;
+                if (!code || !sig) return null;
+                const expectedSig = computeActivationSignature(code, name);
+                if (sig !== expectedSig) return null;
+                return {
+                    code: code.toUpperCase(),
+                    name: name || code.toUpperCase(),
+                    token: `KC-${b64Part}`
+                };
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function detectGithubRepoFromLocation() {
+            try {
+                const host = window.location.hostname || "";
+                const pathParts = (window.location.pathname || "").split("/").filter(Boolean);
+                if (host.endsWith(".github.io")) {
+                    const owner = host.replace(".github.io", "");
+                    const repo = pathParts[0] || `${owner}.github.io`;
+                    return { owner, repo };
+                }
+            } catch (e) {}
+            return { owner: "", repo: "" };
+        }
+
+        function getGithubSyncConfig() {
+            let saved = {};
+            try {
+                saved = JSON.parse(localStorage.getItem(GITHUB_SYNC_CONFIG_KEY) || "{}");
+            } catch (e) {}
+            const auto = detectGithubRepoFromLocation();
+            return {
+                owner: saved.owner || auto.owner || "",
+                repo: saved.repo || auto.repo || "",
+                token: saved.token || ""
+            };
+        }
+
+        async function pushTeacherCodesToGithubRepo(silent = false) {
+            const cfg = getGithubSyncConfig();
+            if (!cfg.owner || !cfg.repo || !cfg.token) return false;
+
+            const apiUrl = `https://api.github.com/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/contents/codes.json`;
+            const headers = {
+                "Authorization": `Bearer ${cfg.token}`,
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json"
+            };
+
+            try {
+                let sha = "";
+                const getRes = await fetch(`${apiUrl}?t=${Date.now()}`, { headers, cache: "no-store" });
+                if (getRes.ok) {
+                    const existingFile = await getRes.json();
+                    sha = existingFile.sha || "";
+                }
+
+                const cleanPayload = {
+                    updatedAt: new Date().toISOString(),
+                    codes: appState.teacherCodes.map(c => ({
+                        name: c.name,
+                        code: c.code,
+                        active: c.active !== false
+                    }))
+                };
+                const contentB64 = btoa(unescape(encodeURIComponent(JSON.stringify(cleanPayload, null, 2))));
+                const body = {
+                    message: "Update kode akses guru KoreksiCerdas",
+                    content: contentB64
+                };
+                if (sha) body.sha = sha;
+
+                const putRes = await fetch(apiUrl, {
+                    method: "PUT",
+                    headers,
+                    body: JSON.stringify(body)
+                });
+                if (putRes.ok) {
+                    if (!silent) showToast("Kode guru otomatis tersinkron ke GitHub (codes.json)!");
+                    return true;
+                }
+            } catch (e) {}
+            if (!silent) showToast("Gagal push ke GitHub. Gunakan Kode Aktivasi KC-... yang sudah disalin.");
+            return false;
+        }
+
+        async function saveAndPushGithubSync() {
+            const owner = (document.getElementById("gh-sync-owner")?.value || "").trim();
+            const repo = (document.getElementById("gh-sync-repo")?.value || "").trim();
+            const token = (document.getElementById("gh-sync-token")?.value || "").trim();
+            try {
+                localStorage.setItem(GITHUB_SYNC_CONFIG_KEY, JSON.stringify({ owner, repo, token }));
+            } catch (e) {}
+            await pushTeacherCodesToGithubRepo(false);
+        }
 
         const SUBJECT_META = {
             bindo: { label: "Bahasa Indonesia" },
@@ -1006,30 +1161,38 @@
 
         async function syncTeacherCodesFromRemoteJson() {
             syncTeacherCodesFromStorage();
-            try {
-                const res = await fetch(`${REMOTE_CODES_JSON_URL}?t=${Date.now()}`, { cache: "no-store" });
-                if (!res.ok) return appState.teacherCodes;
-                const payload = await res.json();
-                const remoteList = Array.isArray(payload.codes) ? payload.codes : (Array.isArray(payload) ? payload : []);
-                if (remoteList.length > 0) {
-                    const mergedMap = new Map(appState.teacherCodes.map(c => [String(c.code).toUpperCase(), c]));
-                    remoteList.forEach(rawItem => {
-                        const norm = normalizeTeacherCodeEntry(rawItem);
-                        if (!norm) return;
-                        const existing = mergedMap.get(norm.code);
-                        if (existing) {
-                            mergedMap.set(norm.code, {
-                                ...norm,
-                                deviceBound: existing.deviceBound || norm.deviceBound,
-                                deviceFp: existing.deviceFp || norm.deviceFp
-                            });
-                        } else {
-                            mergedMap.set(norm.code, norm);
-                        }
-                    });
-                    saveTeacherCodesOnly(Array.from(mergedMap.values()));
-                }
-            } catch (e) {}
+            const urlsToTry = [`${REMOTE_CODES_JSON_URL}?t=${Date.now()}`];
+            const ghCfg = getGithubSyncConfig();
+            if (ghCfg.owner && ghCfg.repo) {
+                urlsToTry.push(`https://raw.githubusercontent.com/${encodeURIComponent(ghCfg.owner)}/${encodeURIComponent(ghCfg.repo)}/main/codes.json?t=${Date.now()}`);
+            }
+
+            for (const url of urlsToTry) {
+                try {
+                    const res = await fetch(url, { cache: "no-store" });
+                    if (!res.ok) continue;
+                    const payload = await res.json();
+                    const remoteList = Array.isArray(payload.codes) ? payload.codes : (Array.isArray(payload) ? payload : []);
+                    if (remoteList.length > 0) {
+                        const mergedMap = new Map(appState.teacherCodes.map(c => [String(c.code).toUpperCase(), c]));
+                        remoteList.forEach(rawItem => {
+                            const norm = normalizeTeacherCodeEntry(rawItem);
+                            if (!norm) return;
+                            const existing = mergedMap.get(norm.code);
+                            if (existing) {
+                                mergedMap.set(norm.code, {
+                                    ...norm,
+                                    deviceBound: existing.deviceBound || norm.deviceBound,
+                                    deviceFp: existing.deviceFp || norm.deviceFp
+                                });
+                            } else {
+                                mergedMap.set(norm.code, norm);
+                            }
+                        });
+                        saveTeacherCodesOnly(Array.from(mergedMap.values()));
+                    }
+                } catch (e) {}
+            }
             return appState.teacherCodes;
         }
 
@@ -1348,13 +1511,26 @@
                 return true;
             }
 
-            const upperCode = rawCode.toUpperCase();
             const fp = getDeviceFingerprint();
-            const matched = appState.teacherCodes.find(t => String(t.code).toUpperCase() === upperCode);
+            const parsedPortable = parsePortableActivationToken(rawCode);
+            const lookupCode = parsedPortable ? parsedPortable.code : rawCode.toUpperCase().replace(/\s+/g, "");
+            let matched = appState.teacherCodes.find(t => String(t.code).toUpperCase() === lookupCode);
+
+            if (!matched && parsedPortable) {
+                matched = {
+                    name: parsedPortable.name,
+                    code: parsedPortable.code,
+                    active: true,
+                    deviceBound: false,
+                    deviceFp: "",
+                    updatedAt: Date.now()
+                };
+                appState.teacherCodes.push(matched);
+            }
 
             if (!matched) {
                 if (!isAutoLogin && errEl) {
-                    errEl.textContent = "Kode Akses tidak terdaftar. Pastikan kode sudah dibuat Admin atau disinkronkan di codes.json.";
+                    errEl.textContent = "Kode Akses tidak terdaftar. Gunakan Kode Aktivasi Lintas HP (KC-...) dari Admin atau pastikan disinkronkan di codes.json.";
                     errEl.classList.remove("hidden");
                 }
                 return false;
@@ -1377,12 +1553,12 @@
             matched.deviceBound = true;
             matched.deviceFp = fp;
             appState.isAdminUnlocked = false;
-            appState.activeUserLabel = matched.name || upperCode;
+            appState.activeUserLabel = matched.name || lookupCode;
             const roleBadge = document.getElementById("role-badge");
             if (roleBadge) roleBadge.textContent = `Guru: ${appState.activeUserLabel}`;
             if (errEl) errEl.classList.add("hidden");
             document.getElementById("access-gate-modal")?.classList.add("hidden");
-            saveRememberLoginState(upperCode, shouldRemember);
+            saveRememberLoginState(rawCode, shouldRemember);
             persistAppStateToLocal();
             if (!isAutoLogin) showToast(`Berhasil masuk sebagai ${appState.activeUserLabel}`);
             return true;
@@ -1398,6 +1574,16 @@
             document.getElementById("access-gate-modal")?.classList.remove("hidden");
         }
 
+        function populateGithubSyncInputs() {
+            const cfg = getGithubSyncConfig();
+            const o = document.getElementById("gh-sync-owner");
+            const r = document.getElementById("gh-sync-repo");
+            const t = document.getElementById("gh-sync-token");
+            if (o && !o.value) o.value = cfg.owner;
+            if (r && !r.value) r.value = cfg.repo;
+            if (t && !t.value) t.value = cfg.token;
+        }
+
         async function openAdminCodesModal() {
             if (!appState.isAdminUnlocked) {
                 const pinInp = document.getElementById("admin-pin-input");
@@ -1405,6 +1591,7 @@
                 document.getElementById("admin-pin-modal")?.classList.remove("hidden");
                 return;
             }
+            populateGithubSyncInputs();
             await syncTeacherCodesFromRemoteJson();
             renderAdminTeacherCodesList();
             document.getElementById("admin-codes-modal")?.classList.remove("hidden");
@@ -1417,6 +1604,7 @@
                 const roleBadge = document.getElementById("role-badge");
                 if (roleBadge) roleBadge.textContent = "Admin Utama";
                 document.getElementById("admin-pin-modal")?.classList.add("hidden");
+                populateGithubSyncInputs();
                 await syncTeacherCodesFromRemoteJson();
                 renderAdminTeacherCodesList();
                 document.getElementById("admin-codes-modal")?.classList.remove("hidden");
@@ -1439,7 +1627,20 @@
             if (codeInp) codeInp.value = `${prefix}${num}`;
         }
 
-        function createNewTeacherCode() {
+        function copySingleTeacherActivationToken(idx) {
+            const item = appState.teacherCodes[idx];
+            if (!item) return;
+            const token = buildPortableActivationToken(item.code, item.name);
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(token)
+                    .then(() => showToast(`Kode Aktivasi Lintas HP (${token}) disalin! Kirim ke ${item.name}`))
+                    .catch(() => prompt(`Salin Kode Aktivasi Lintas HP untuk ${item.name}:`, token));
+            } else {
+                prompt(`Salin Kode Aktivasi Lintas HP untuk ${item.name}:`, token);
+            }
+        }
+
+        async function createNewTeacherCode() {
             const nameEl = document.getElementById("new-teacher-name");
             const codeEl = document.getElementById("new-teacher-code");
             const name = (nameEl?.value || "").trim() || "Guru Baru";
@@ -1469,7 +1670,17 @@
             saveTeacherCodesOnly(appState.teacherCodes, ts);
             persistAppStateToLocal(ts);
             renderAdminTeacherCodesList();
-            showToast(`Kode ${code} (${name}) tersimpan permanen`);
+
+            const activationToken = buildPortableActivationToken(code, name);
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(activationToken).catch(() => {});
+            }
+            const pushed = await pushTeacherCodesToGithubRepo(true);
+            if (pushed) {
+                showToast(`Kode ${code} tersimpan & tersinkron ke GitHub! Kode Aktivasi: ${activationToken}`);
+            } else {
+                showToast(`Kode ${code} tersimpan! Kode Aktivasi Lintas HP (${activationToken}) otomatis disalin`);
+            }
         }
 
         function toggleTeacherCodeActive(idx) {
@@ -1508,25 +1719,33 @@
                 container.innerHTML = `<p class="text-xs text-slate-400 text-center py-4">Belum ada kode guru tersimpan.</p>`;
                 return;
             }
-            container.innerHTML = appState.teacherCodes.map((item, idx) => `
-                <div class="rounded-xl border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                        <div class="flex items-center gap-1.5">
-                            <span class="font-mono text-xs font-extrabold text-slate-900 bg-slate-100 px-2 py-0.5 rounded">${escapeHtml(item.code)}</span>
-                            <span class="text-xs font-bold text-slate-800">${escapeHtml(item.name)}</span>
+            container.innerHTML = appState.teacherCodes.map((item, idx) => {
+                const token = buildPortableActivationToken(item.code, item.name);
+                return `
+                <div class="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <div class="flex items-center gap-1.5">
+                                <span class="font-mono text-xs font-extrabold text-slate-900 bg-slate-100 px-2 py-0.5 rounded">${escapeHtml(item.code)}</span>
+                                <span class="text-xs font-bold text-slate-800">${escapeHtml(item.name)}</span>
+                            </div>
+                            <p class="text-[11px] text-slate-500 mt-1">
+                                Status: <strong class="${item.active ? "text-emerald-600" : "text-rose-600"}">${item.active ? "Aktif" : "Nonaktif"}</strong>
+                                • Perangkat: <strong>${item.deviceBound ? "Terkunci 1 HP" : "Belum Dipakai"}</strong>
+                            </p>
                         </div>
-                        <p class="text-[11px] text-slate-500 mt-1">
-                            Status: <strong class="${item.active ? "text-emerald-600" : "text-rose-600"}">${item.active ? "Aktif" : "Nonaktif"}</strong>
-                            • Perangkat: <strong>${item.deviceBound ? "Terkunci 1 HP" : "Belum Dipakai"}</strong>
-                        </p>
+                        <div class="flex items-center gap-1.5">
+                            <button type="button" onclick="copySingleTeacherActivationToken(${idx})" class="rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 text-[11px] font-bold px-2 py-1">Salin Kode HP Lain</button>
+                            ${item.deviceBound ? `<button type="button" onclick="resetTeacherCodeDevice(${idx})" class="rounded-lg bg-sky-50 border border-sky-200 text-sky-700 text-[11px] font-bold px-2 py-1">Reset HP</button>` : ""}
+                            <button type="button" onclick="toggleTeacherCodeActive(${idx})" class="rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold px-2 py-1">${item.active ? "Nonaktifkan" : "Aktifkan"}</button>
+                            <button type="button" onclick="deleteTeacherCode(${idx})" class="rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-bold px-2 py-1">Hapus</button>
+                        </div>
                     </div>
-                    <div class="flex items-center gap-1.5">
-                        ${item.deviceBound ? `<button type="button" onclick="resetTeacherCodeDevice(${idx})" class="rounded-lg bg-sky-50 border border-sky-200 text-sky-700 text-[11px] font-bold px-2 py-1">Reset HP</button>` : ""}
-                        <button type="button" onclick="toggleTeacherCodeActive(${idx})" class="rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold px-2 py-1">${item.active ? "Nonaktifkan" : "Aktifkan"}</button>
-                        <button type="button" onclick="deleteTeacherCode(${idx})" class="rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-bold px-2 py-1">Hapus</button>
+                    <div class="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5 flex items-center justify-between gap-2">
+                        <span class="font-mono text-[10px] text-slate-600 truncate">Kode Lintas HP: <strong class="text-slate-900">${escapeHtml(token)}</strong></span>
                     </div>
                 </div>
-            `).join("");
+            `}).join("");
         }
 
         function escapeHtml(str) {
