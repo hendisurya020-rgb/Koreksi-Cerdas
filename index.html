@@ -1226,13 +1226,70 @@
                 }))
             };
             const jsonText = JSON.stringify(cleanExport, null, 2);
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(jsonText)
-                    .then(() => showToast("JSON kode guru disalin! Tempel ke file codes.json di GitHub"))
-                    .catch(() => prompt("Salin isi codes.json berikut:", jsonText));
-            } else {
-                prompt("Salin isi codes.json berikut:", jsonText);
+            copyTextReliably(jsonText, "JSON kode guru disalin! Tempel ke file codes.json di GitHub");
+        }
+
+        function copyTextReliably(text, successMessage, fallbackBoxId) {
+            const str = String(text || "");
+            if (!str) return false;
+
+            let copied = false;
+            try {
+                const ta = document.createElement("textarea");
+                ta.value = str;
+                ta.setAttribute("readonly", "");
+                ta.style.position = "fixed";
+                ta.style.top = "0";
+                ta.style.left = "-9999px";
+                ta.style.opacity = "0";
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                ta.setSelectionRange(0, str.length);
+                copied = document.execCommand("copy");
+                document.body.removeChild(ta);
+            } catch (e) {}
+
+            if (!copied && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                navigator.clipboard.writeText(str)
+                    .then(() => {
+                        if (successMessage) showToast(successMessage);
+                    })
+                    .catch(() => {
+                        if (fallbackBoxId) {
+                            const box = document.getElementById(fallbackBoxId);
+                            if (box) {
+                                box.classList.remove("hidden");
+                                const inp = box.querySelector("input");
+                                if (inp) {
+                                    inp.focus();
+                                    inp.select();
+                                }
+                            }
+                        }
+                        showToast("Tekan tahan kode untuk menyalin manual");
+                    });
+                return true;
             }
+
+            if (copied) {
+                if (successMessage) showToast(successMessage);
+                return true;
+            }
+
+            if (fallbackBoxId) {
+                const box = document.getElementById(fallbackBoxId);
+                if (box) {
+                    box.classList.remove("hidden");
+                    const inp = box.querySelector("input");
+                    if (inp) {
+                        inp.focus();
+                        inp.select();
+                    }
+                }
+            }
+            showToast("Tekan tahan kode di kotak untuk menyalin");
+            return false;
         }
 
         function saveRememberLoginState(rawCode, shouldRemember) {
@@ -1771,13 +1828,11 @@
             const item = appState.teacherCodes[idx];
             if (!item) return;
             const token = buildPortableActivationToken(item.code, item.name);
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(token)
-                    .then(() => showToast(`Kode Aktivasi Lintas HP (${token}) disalin! Kirim ke ${item.name}`))
-                    .catch(() => prompt(`Salin Kode Aktivasi Lintas HP untuk ${item.name}:`, token));
-            } else {
-                prompt(`Salin Kode Aktivasi Lintas HP untuk ${item.name}:`, token);
-            }
+            copyTextReliably(
+                token,
+                `Kode Aktivasi Lintas HP (${token}) disalin! Kirim ke ${item.name}`,
+                `kc-copy-fallback-${idx}`
+            );
         }
 
         async function createNewTeacherCode() {
@@ -1812,9 +1867,7 @@
             renderAdminTeacherCodesList();
 
             const activationToken = buildPortableActivationToken(code, name);
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(activationToken).catch(() => {});
-            }
+            copyTextReliably(activationToken, "");
             const pushed = await pushTeacherCodesToGithubRepo(true);
             if (pushed) {
                 showToast(`Kode ${code} tersimpan & tersinkron ke GitHub! Kode Aktivasi: ${activationToken}`);
@@ -1892,7 +1945,11 @@
                         </div>
                     </div>
                     <div class="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5 flex items-center justify-between gap-2">
-                        <span class="font-mono text-[10px] text-slate-600 truncate">Kode Lintas HP: <strong class="text-slate-900">${escapeHtml(token)}</strong></span>
+                        <span class="font-mono text-[10px] text-slate-600 truncate">Kode Lintas HP: <strong class="text-slate-900 select-all">${escapeHtml(token)}</strong></span>
+                    </div>
+                    <div id="kc-copy-fallback-${idx}" class="hidden rounded-lg bg-amber-50 border border-amber-200 p-2 space-y-1">
+                        <p class="text-[10px] font-bold text-amber-800">Salin manual kode di bawah ini:</p>
+                        <input type="text" readonly value="${escapeHtml(token)}" onclick="this.select()" class="w-full rounded border border-amber-300 bg-white px-2 py-1 font-mono text-[11px] font-bold text-slate-900 select-all" />
                     </div>
                 </div>
             `}).join("");
