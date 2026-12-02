@@ -91,6 +91,22 @@
         </div>
     </div>
 
+    <script>
+        // Cek cepat sesi login tersimpan sebelum layar pertama tampil agar langsung masuk tanpa kedipan gerbang login
+        (function fastAutoLoginCheck() {
+            try {
+                const rawSession = localStorage.getItem("mhsd_koreksicerdas_remember_login_v1");
+                if (rawSession) {
+                    const parsed = JSON.parse(rawSession);
+                    if (parsed && parsed.remember && parsed.code) {
+                        const gate = document.getElementById("access-gate-modal");
+                        if (gate) gate.classList.add("hidden");
+                    }
+                }
+            } catch (e) {}
+        })();
+    </script>
+
     <!-- Header Utama -->
     <header class="bg-white border-b border-slate-200 sticky top-0 z-30 no-print">
         <div class="max-w-5xl mx-auto px-3 sm:px-6 py-3 space-y-3">
@@ -130,7 +146,7 @@
                     <button
                         type="button"
                         onclick="lockAppScreen()"
-                        title="Kunci / Keluar Aplikasi"
+                        title="Kunci Layar (Tetap Ingat Kode)"
                         class="rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 p-2 transition"
                     >
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
@@ -1174,22 +1190,27 @@
                     const payload = await res.json();
                     const remoteList = Array.isArray(payload.codes) ? payload.codes : (Array.isArray(payload) ? payload : []);
                     if (remoteList.length > 0) {
-                        const mergedMap = new Map(appState.teacherCodes.map(c => [String(c.code).toUpperCase(), c]));
+                        const remoteMap = new Map();
                         remoteList.forEach(rawItem => {
                             const norm = normalizeTeacherCodeEntry(rawItem);
-                            if (!norm) return;
-                            const existing = mergedMap.get(norm.code);
-                            if (existing) {
-                                mergedMap.set(norm.code, {
-                                    ...norm,
-                                    deviceBound: existing.deviceBound || norm.deviceBound,
-                                    deviceFp: existing.deviceFp || norm.deviceFp
-                                });
-                            } else {
-                                mergedMap.set(norm.code, norm);
-                            }
+                            if (norm) remoteMap.set(norm.code, norm);
                         });
-                        saveTeacherCodesOnly(Array.from(mergedMap.values()));
+
+                        const existingMap = new Map(appState.teacherCodes.map(c => [String(c.code).toUpperCase(), c]));
+                        const syncedList = [];
+
+                        // Sinkronisasi ketat mengikuti daftar remote (jika dihapus di admin/remote, ikut terhapus)
+                        remoteMap.forEach((norm, codeKey) => {
+                            const existing = existingMap.get(codeKey);
+                            syncedList.push({
+                                ...norm,
+                                active: norm.active !== false,
+                                deviceBound: existing ? (existing.deviceBound || norm.deviceBound) : norm.deviceBound,
+                                deviceFp: existing ? (existing.deviceFp || norm.deviceFp) : norm.deviceFp
+                            });
+                        });
+
+                        saveTeacherCodesOnly(syncedList);
                     }
                 } catch (e) {}
             }
@@ -1615,34 +1636,44 @@
             const lookupCode = parsedPortable ? parsedPortable.code : rawCode.toUpperCase().replace(/\s+/g, "");
             let matched = appState.teacherCodes.find(t => String(t.code).toUpperCase() === lookupCode);
 
+            // Jika token lintas HP valid (KC-...) namun belum ada di array lokal setelah refresh/pembersihan cache, daftarkan otomatis
             if (!matched && parsedPortable) {
                 matched = {
-                    name: parsedPortable.name,
-                    code: parsedPortable.code,
+                    name: parsedPortable.name || lookupCode,
+                    code: lookupCode,
                     active: true,
-                    deviceBound: false,
-                    deviceFp: "",
+                    deviceBound: true,
+                    deviceFp: fp,
                     updatedAt: Date.now()
                 };
                 appState.teacherCodes.push(matched);
             }
 
             if (!matched) {
-                if (!isAutoLogin && errEl) {
-                    errEl.textContent = "Kode Akses tidak terdaftar. Gunakan Kode Aktivasi Lintas HP (KC-...) dari Admin atau pastikan disinkronkan di codes.json.";
+                if (isAutoLogin) {
+                    // Pertahankan sesi tersimpan jika hanya gagal sinkronisasi jaringan sementara
+                    document.getElementById("access-gate-modal")?.classList.remove("hidden");
+                } else if (errEl) {
+                    errEl.textContent = "Kode Akses tidak terdaftar atau telah dihapus oleh Admin.";
                     errEl.classList.remove("hidden");
                 }
                 return false;
             }
             if (matched.active === false) {
-                if (!isAutoLogin && errEl) {
+                if (isAutoLogin) {
+                    saveRememberLoginState("", false);
+                    document.getElementById("access-gate-modal")?.classList.remove("hidden");
+                } else if (errEl) {
                     errEl.textContent = "Kode Akses Anda sedang dinonaktifkan oleh Admin.";
                     errEl.classList.remove("hidden");
                 }
                 return false;
             }
             if (matched.deviceBound && matched.deviceFp && matched.deviceFp !== fp) {
-                if (!isAutoLogin && errEl) {
+                if (isAutoLogin) {
+                    saveRememberLoginState("", false);
+                    document.getElementById("access-gate-modal")?.classList.remove("hidden");
+                } else if (errEl) {
                     errEl.textContent = "Kode ini sudah terkunci di perangkat HP/laptop lain.";
                     errEl.classList.remove("hidden");
                 }
@@ -1651,6 +1682,11 @@
 
             matched.deviceBound = true;
             matched.deviceFp = fp;
+            matched.updatedAt = Date.now();
+            const ts = Date.now();
+            saveTeacherCodesOnly(appState.teacherCodes, ts);
+            persistAppStateToLocal(ts);
+
             appState.isAdminUnlocked = false;
             appState.activeUserLabel = matched.name || lookupCode;
             const roleBadge = document.getElementById("role-badge");
@@ -1658,18 +1694,23 @@
             if (errEl) errEl.classList.add("hidden");
             document.getElementById("access-gate-modal")?.classList.add("hidden");
             saveRememberLoginState(rawCode, shouldRemember);
-            persistAppStateToLocal();
-            if (!isAutoLogin) showToast(`Berhasil masuk sebagai ${appState.activeUserLabel}`);
+            if (!isAutoLogin) showToast(`Selamat datang, ${appState.activeUserLabel}`);
             return true;
         }
 
         function lockAppScreen() {
             persistAppStateToLocal();
+            const savedSession = getSavedRememberLoginState();
             const rememberEl = document.getElementById("gate-remember-checkbox");
-            if (rememberEl) rememberEl.checked = false;
-            saveRememberLoginState("", false);
             const inputEl = document.getElementById("gate-code-input");
-            if (inputEl) inputEl.value = "";
+
+            if (savedSession && savedSession.remember && savedSession.code) {
+                if (rememberEl) rememberEl.checked = true;
+                if (inputEl) inputEl.value = savedSession.code;
+            } else {
+                if (rememberEl) rememberEl.checked = true;
+                if (inputEl) inputEl.value = "";
+            }
             document.getElementById("access-gate-modal")?.classList.remove("hidden");
         }
 
@@ -1787,8 +1828,12 @@
             if (!item) return;
             item.active = !item.active;
             item.updatedAt = Date.now();
-            persistAppStateToLocal(Date.now());
+            const ts = Date.now();
+            saveTeacherCodesOnly(appState.teacherCodes, ts);
+            persistAppStateToLocal(ts);
+            pushTeacherCodesToGithubRepo(true);
             renderAdminTeacherCodesList();
+            showToast(`Kode ${item.code} ${item.active ? "diaktifkan" : "dinonaktifkan"}`);
         }
 
         function resetTeacherCodeDevice(idx) {
@@ -1797,7 +1842,10 @@
             item.deviceBound = false;
             item.deviceFp = "";
             item.updatedAt = Date.now();
-            persistAppStateToLocal(Date.now());
+            const ts = Date.now();
+            saveTeacherCodesOnly(appState.teacherCodes, ts);
+            persistAppStateToLocal(ts);
+            pushTeacherCodesToGithubRepo(true);
             renderAdminTeacherCodesList();
             showToast(`Perangkat untuk kode ${item.code} telah direset`);
         }
@@ -1806,7 +1854,10 @@
             const item = appState.teacherCodes[idx];
             if (!item) return;
             appState.teacherCodes.splice(idx, 1);
-            persistAppStateToLocal(Date.now());
+            const ts = Date.now();
+            saveTeacherCodesOnly(appState.teacherCodes, ts);
+            persistAppStateToLocal(ts);
+            pushTeacherCodesToGithubRepo(true);
             renderAdminTeacherCodesList();
             showToast(`Kode ${item.code} dihapus`);
         }
@@ -2157,7 +2208,7 @@ Aturan penting:
                     const m = line.match(/^(\d{1,2})\s*[\.\)\-:]\s*(.+)$/);
                     if (m) {
                         const num = parseInt(m[1], 10);
-                        if (num >= 1 && num <= Math.max(subj.shortCount, 20)) {
+                        if (num >= 1 && num <= Math.max(subj.shortCount, 30)) {
                             parsed.short[num] = m[2].trim();
                         }
                     }
@@ -2165,7 +2216,7 @@ Aturan penting:
                     const m = line.match(/^(\d{1,2})\s*[\.\)\-:]\s*(.+)$/);
                     if (m) {
                         const num = parseInt(m[1], 10);
-                        if (num >= 1 && num <= Math.max(subj.essayCount, 15)) {
+                        if (num >= 1 && num <= Math.max(subj.essayCount, 20)) {
                             parsed.essay[num] = m[2].trim();
                         }
                     }
@@ -3204,25 +3255,23 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
                 }
             } catch (e) {}
 
-            const idbSaved = await readStateFromIndexedDB();
             const idbCodesBackup = await readKeyFromIndexedDB("teacher_codes_backup");
-
-            if (idbSaved && idbSaved.subjects) {
-                applyLoadedPayload({
-                    subjects: idbSaved.subjects,
-                    teacherMeta: idbSaved.teacherMeta
-                });
-            }
-
-            if (idbCodesBackup && Array.isArray(idbCodesBackup.codes) && idbCodesBackup.codes.length > 0) {
-                const existingMap = new Map(appState.teacherCodes.map(c => [String(c.code).toUpperCase(), c]));
-                idbCodesBackup.codes.forEach(c => {
-                    const norm = normalizeTeacherCodeEntry(c);
-                    if (norm && !existingMap.has(norm.code)) {
-                        existingMap.set(norm.code, norm);
+            if (idbCodesBackup && Array.isArray(idbCodesBackup.codes)) {
+                const localTs = (() => {
+                    try {
+                        const p = JSON.parse(localStorage.getItem(TEACHER_CODES_DEDICATED_KEY) || "{}");
+                        return typeof p.updatedAt === "number" ? p.updatedAt : 0;
+                    } catch (e) {
+                        return 0;
                     }
-                });
-                appState.teacherCodes = Array.from(existingMap.values());
+                })();
+                const idbTs = typeof idbCodesBackup.updatedAt === "number" ? idbCodesBackup.updatedAt : 0;
+                if (idbTs > localTs) {
+                    appState.teacherCodes = idbCodesBackup.codes
+                        .map(c => normalizeTeacherCodeEntry(c))
+                        .filter(Boolean);
+                    saveTeacherCodesOnly(appState.teacherCodes, idbTs);
+                }
             }
 
             refreshAllUIForCurrentSubject();
@@ -3231,10 +3280,13 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
             syncTeacherCodesFromRemoteJson().then(async () => {
                 const retrySession = await getSavedRememberLoginStateAsync();
                 const gateModal = document.getElementById("access-gate-modal");
-                if (retrySession && retrySession.code && gateModal && !gateModal.classList.contains("hidden")) {
+                if (retrySession && retrySession.code) {
                     const inputEl = document.getElementById("gate-code-input");
                     if (inputEl) inputEl.value = retrySession.code;
-                    await verifyAccessGate(null, true);
+                    const stillValid = await verifyAccessGate(null, true);
+                    if (!stillValid && gateModal) {
+                        gateModal.classList.remove("hidden");
+                    }
                 }
             });
         }
