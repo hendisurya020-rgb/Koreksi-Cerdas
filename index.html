@@ -866,7 +866,9 @@
                     codes: appState.teacherCodes.map(c => ({
                         name: c.name,
                         code: c.code,
-                        active: c.active !== false
+                        active: c.active !== false,
+                        deviceBound: Boolean(c.deviceBound),
+                        deviceFp: c.deviceFp || ""
                     }))
                 };
                 const contentB64 = btoa(unescape(encodeURIComponent(JSON.stringify(cleanPayload, null, 2))));
@@ -1065,7 +1067,7 @@
                 name: String(entry.name || entry.label || "Guru").trim() || "Guru",
                 code,
                 active: entry.active !== false,
-                deviceBound: Boolean(entry.deviceBound),
+                deviceBound: Boolean(entry.deviceBound || entry.used || entry.deviceFp),
                 deviceFp: entry.deviceFp ? String(entry.deviceFp) : "",
                 updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : Date.now()
             };
@@ -1189,7 +1191,8 @@
                     if (!res.ok) continue;
                     const payload = await res.json();
                     const remoteList = Array.isArray(payload.codes) ? payload.codes : (Array.isArray(payload) ? payload : []);
-                    if (remoteList.length > 0) {
+                    const remoteUpdatedAt = payload.updatedAt ? Date.parse(payload.updatedAt) : 0;
+                    if (Array.isArray(payload.codes)) {
                         const remoteMap = new Map();
                         remoteList.forEach(rawItem => {
                             const norm = normalizeTeacherCodeEntry(rawItem);
@@ -1202,15 +1205,22 @@
                         // Sinkronisasi ketat mengikuti daftar remote (jika dihapus di admin/remote, ikut terhapus)
                         remoteMap.forEach((norm, codeKey) => {
                             const existing = existingMap.get(codeKey);
+                            const isBound = Boolean(
+                                (existing && existing.deviceBound) ||
+                                norm.deviceBound ||
+                                (existing && existing.deviceFp) ||
+                                norm.deviceFp
+                            );
                             syncedList.push({
                                 ...norm,
                                 active: norm.active !== false,
-                                deviceBound: existing ? (existing.deviceBound || norm.deviceBound) : norm.deviceBound,
-                                deviceFp: existing ? (existing.deviceFp || norm.deviceFp) : norm.deviceFp
+                                deviceBound: isBound,
+                                deviceFp: (existing && existing.deviceFp) || norm.deviceFp || "",
+                                updatedAt: Math.max(norm.updatedAt || 0, remoteUpdatedAt || 0)
                             });
                         });
 
-                        saveTeacherCodesOnly(syncedList);
+                        saveTeacherCodesOnly(syncedList, remoteUpdatedAt || Date.now());
                     }
                 } catch (e) {}
             }
@@ -1222,7 +1232,9 @@
                 codes: appState.teacherCodes.map(c => ({
                     name: c.name,
                     code: c.code,
-                    active: c.active !== false
+                    active: c.active !== false,
+                    deviceBound: Boolean(c.deviceBound),
+                    deviceFp: c.deviceFp || ""
                 }))
             };
             const jsonText = JSON.stringify(cleanExport, null, 2);
@@ -1684,17 +1696,21 @@
             }
 
             syncTeacherCodesFromStorage();
-            if (!isAutoLogin) {
-                await syncTeacherCodesFromRemoteJson();
-            }
+            await syncTeacherCodesFromRemoteJson();
 
             const fp = getDeviceFingerprint();
             const parsedPortable = parsePortableActivationToken(rawCode);
             const lookupCode = parsedPortable ? parsedPortable.code : rawCode.toUpperCase().replace(/\s+/g, "");
             let matched = appState.teacherCodes.find(t => String(t.code).toUpperCase() === lookupCode);
 
-            // Jika token lintas HP valid (KC-...) namun belum ada di array lokal setelah refresh/pembersihan cache, daftarkan otomatis
-            if (!matched && parsedPortable) {
+            const hasGithubSyncConfigured = Boolean(
+                (getGithubSyncConfig().owner && getGithubSyncConfig().repo) ||
+                window.location.hostname.endsWith(".github.io")
+            );
+
+            // Jika token lintas HP valid (KC-...) dan mode offline tanpa remote codes.json, izinkan registrasi pertama kali
+            // Namun jika ada sinkronisasi remote atau sudah dihapus di perangkat, jangan buat ulang kode yang sudah dihapus!
+            if (!matched && parsedPortable && !hasGithubSyncConfigured) {
                 matched = {
                     name: parsedPortable.name || lookupCode,
                     code: lookupCode,
@@ -1707,30 +1723,27 @@
             }
 
             if (!matched) {
-                if (isAutoLogin) {
-                    // Pertahankan sesi tersimpan jika hanya gagal sinkronisasi jaringan sementara
-                    document.getElementById("access-gate-modal")?.classList.remove("hidden");
-                } else if (errEl) {
+                saveRememberLoginState("", false);
+                document.getElementById("access-gate-modal")?.classList.remove("hidden");
+                if (!isAutoLogin && errEl) {
                     errEl.textContent = "Kode Akses tidak terdaftar atau telah dihapus oleh Admin.";
                     errEl.classList.remove("hidden");
                 }
                 return false;
             }
             if (matched.active === false) {
-                if (isAutoLogin) {
-                    saveRememberLoginState("", false);
-                    document.getElementById("access-gate-modal")?.classList.remove("hidden");
-                } else if (errEl) {
+                saveRememberLoginState("", false);
+                document.getElementById("access-gate-modal")?.classList.remove("hidden");
+                if (!isAutoLogin && errEl) {
                     errEl.textContent = "Kode Akses Anda sedang dinonaktifkan oleh Admin.";
                     errEl.classList.remove("hidden");
                 }
                 return false;
             }
             if (matched.deviceBound && matched.deviceFp && matched.deviceFp !== fp) {
-                if (isAutoLogin) {
-                    saveRememberLoginState("", false);
-                    document.getElementById("access-gate-modal")?.classList.remove("hidden");
-                } else if (errEl) {
+                saveRememberLoginState("", false);
+                document.getElementById("access-gate-modal")?.classList.remove("hidden");
+                if (!isAutoLogin && errEl) {
                     errEl.textContent = "Kode ini sudah terkunci di perangkat HP/laptop lain.";
                     errEl.classList.remove("hidden");
                 }
@@ -1743,6 +1756,7 @@
             const ts = Date.now();
             saveTeacherCodesOnly(appState.teacherCodes, ts);
             persistAppStateToLocal(ts);
+            pushTeacherCodesToGithubRepo(true);
 
             appState.isAdminUnlocked = false;
             appState.activeUserLabel = matched.name || lookupCode;
@@ -1924,22 +1938,26 @@
             }
             container.innerHTML = appState.teacherCodes.map((item, idx) => {
                 const token = buildPortableActivationToken(item.code, item.name);
+                const isUsed = Boolean(item.deviceBound || item.deviceFp);
                 return `
-                <div class="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
+                <div class="rounded-xl border ${isUsed ? "border-amber-200 bg-amber-50/30" : "border-slate-200 bg-white"} p-3 space-y-2">
                     <div class="flex flex-wrap items-center justify-between gap-2">
                         <div>
-                            <div class="flex items-center gap-1.5">
+                            <div class="flex flex-wrap items-center gap-1.5">
                                 <span class="font-mono text-xs font-extrabold text-slate-900 bg-slate-100 px-2 py-0.5 rounded">${escapeHtml(item.code)}</span>
                                 <span class="text-xs font-bold text-slate-800">${escapeHtml(item.name)}</span>
+                                <span class="text-[10px] font-extrabold px-2 py-0.5 rounded-full ${isUsed ? "bg-amber-100 text-amber-800 border border-amber-300" : "bg-sky-100 text-sky-800 border border-sky-200"}">
+                                    ${isUsed ? "Terpakai" : "Belum Terpakai"}
+                                </span>
                             </div>
                             <p class="text-[11px] text-slate-500 mt-1">
                                 Status: <strong class="${item.active ? "text-emerald-600" : "text-rose-600"}">${item.active ? "Aktif" : "Nonaktif"}</strong>
-                                • Perangkat: <strong>${item.deviceBound ? "Terkunci 1 HP" : "Belum Dipakai"}</strong>
+                                • Keterangan: <strong class="${isUsed ? "text-amber-700" : "text-slate-600"}">${isUsed ? "Terpakai (Terkunci 1 Perangkat)" : "Belum Terpakai"}</strong>
                             </p>
                         </div>
                         <div class="flex items-center gap-1.5">
                             <button type="button" onclick="copySingleTeacherActivationToken(${idx})" class="rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 text-[11px] font-bold px-2 py-1">Salin Kode HP Lain</button>
-                            ${item.deviceBound ? `<button type="button" onclick="resetTeacherCodeDevice(${idx})" class="rounded-lg bg-sky-50 border border-sky-200 text-sky-700 text-[11px] font-bold px-2 py-1">Reset HP</button>` : ""}
+                            ${isUsed ? `<button type="button" onclick="resetTeacherCodeDevice(${idx})" class="rounded-lg bg-sky-50 border border-sky-200 text-sky-700 text-[11px] font-bold px-2 py-1">Reset HP</button>` : ""}
                             <button type="button" onclick="toggleTeacherCodeActive(${idx})" class="rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold px-2 py-1">${item.active ? "Nonaktifkan" : "Aktifkan"}</button>
                             <button type="button" onclick="deleteTeacherCode(${idx})" class="rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-bold px-2 py-1">Hapus</button>
                         </div>
