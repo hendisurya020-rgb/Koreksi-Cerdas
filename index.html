@@ -1215,17 +1215,112 @@
         }
 
         function saveRememberLoginState(rawCode, shouldRemember) {
+            const cleanCode = String(rawCode || "").trim();
+            if (shouldRemember && cleanCode) {
+                const sessionObj = {
+                    code: cleanCode,
+                    remember: true,
+                    savedAt: Date.now()
+                };
+                const serialized = JSON.stringify(sessionObj);
+
+                try {
+                    localStorage.setItem(REMEMBER_LOGIN_SESSION_KEY, serialized);
+                } catch (e) {}
+
+                try {
+                    const winObj = window.name && window.name.startsWith("{") ? JSON.parse(window.name) : {};
+                    winObj.mhsdRememberLogin = sessionObj;
+                    window.name = JSON.stringify(winObj);
+                } catch (e) {}
+
+                try {
+                    const expires = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toUTCString();
+                    document.cookie = `${REMEMBER_LOGIN_SESSION_KEY}=${encodeURIComponent(cleanCode)}; expires=${expires}; path=/; SameSite=Lax`;
+                } catch (e) {}
+
+                try {
+                    if (window.indexedDB) {
+                        const req = indexedDB.open(IDB_NAME, 1);
+                        req.onupgradeneeded = function (e) {
+                            const db = e.target.result;
+                            if (!db.objectStoreNames.contains(IDB_STORE)) {
+                                db.createObjectStore(IDB_STORE);
+                            }
+                        };
+                        req.onsuccess = function (e) {
+                            const db = e.target.result;
+                            const tx = db.transaction(IDB_STORE, "readwrite");
+                            tx.objectStore(IDB_STORE).put(sessionObj, "remember_login_session");
+                        };
+                    }
+                } catch (e) {}
+            } else {
+                try { localStorage.removeItem(REMEMBER_LOGIN_SESSION_KEY); } catch (e) {}
+                try {
+                    const winObj = window.name && window.name.startsWith("{") ? JSON.parse(window.name) : {};
+                    delete winObj.mhsdRememberLogin;
+                    window.name = JSON.stringify(winObj);
+                } catch (e) {}
+                try {
+                    document.cookie = `${REMEMBER_LOGIN_SESSION_KEY}=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;`;
+                } catch (e) {}
+                try {
+                    if (window.indexedDB) {
+                        const req = indexedDB.open(IDB_NAME, 1);
+                        req.onsuccess = function (e) {
+                            const db = e.target.result;
+                            if (db.objectStoreNames.contains(IDB_STORE)) {
+                                const tx = db.transaction(IDB_STORE, "readwrite");
+                                tx.objectStore(IDB_STORE).delete("remember_login_session");
+                            }
+                        };
+                    }
+                } catch (e) {}
+            }
+        }
+
+        async function getSavedRememberLoginStateAsync() {
             try {
-                if (shouldRemember && rawCode) {
-                    localStorage.setItem(REMEMBER_LOGIN_SESSION_KEY, JSON.stringify({
-                        code: String(rawCode).trim(),
-                        remember: true,
-                        savedAt: Date.now()
-                    }));
-                } else {
-                    localStorage.removeItem(REMEMBER_LOGIN_SESSION_KEY);
+                const raw = localStorage.getItem(REMEMBER_LOGIN_SESSION_KEY);
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (parsed && parsed.remember && parsed.code) return parsed;
                 }
             } catch (e) {}
+
+            try {
+                const idbSession = await readKeyFromIndexedDB("remember_login_session");
+                if (idbSession && idbSession.remember && idbSession.code) {
+                    saveRememberLoginState(idbSession.code, true);
+                    return idbSession;
+                }
+            } catch (e) {}
+
+            try {
+                if (window.name && window.name.startsWith("{")) {
+                    const winObj = JSON.parse(window.name);
+                    const ws = winObj.mhsdRememberLogin;
+                    if (ws && ws.remember && ws.code) {
+                        saveRememberLoginState(ws.code, true);
+                        return ws;
+                    }
+                }
+            } catch (e) {}
+
+            try {
+                const match = document.cookie.match(new RegExp(`(?:^|; )${REMEMBER_LOGIN_SESSION_KEY}=([^;]*)`));
+                if (match && match[1]) {
+                    const decodedCode = decodeURIComponent(match[1]);
+                    if (decodedCode) {
+                        const obj = { code: decodedCode, remember: true, savedAt: Date.now() };
+                        saveRememberLoginState(decodedCode, true);
+                        return obj;
+                    }
+                }
+            } catch (e) {}
+
+            return null;
         }
 
         function getSavedRememberLoginState() {
@@ -1484,7 +1579,6 @@
 
         async function verifyAccessGate(event, isAutoLogin = false) {
             if (event) event.preventDefault();
-            await syncTeacherCodesFromRemoteJson();
             const inputEl = document.getElementById("gate-code-input");
             const rememberEl = document.getElementById("gate-remember-checkbox");
             const errEl = document.getElementById("gate-error-msg");
@@ -1509,6 +1603,11 @@
                 saveRememberLoginState(rawCode, shouldRemember);
                 if (!isAutoLogin) showToast("Selamat datang, Admin Utama");
                 return true;
+            }
+
+            syncTeacherCodesFromStorage();
+            if (!isAutoLogin) {
+                await syncTeacherCodesFromRemoteJson();
             }
 
             const fp = getDeviceFingerprint();
@@ -3061,6 +3160,16 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
 
         async function initAppData() {
             syncTeacherCodesFromStorage();
+
+            const savedSession = await getSavedRememberLoginStateAsync();
+            if (savedSession && savedSession.code) {
+                const inputEl = document.getElementById("gate-code-input");
+                const rememberEl = document.getElementById("gate-remember-checkbox");
+                if (inputEl) inputEl.value = savedSession.code;
+                if (rememberEl) rememberEl.checked = true;
+                await verifyAccessGate(null, true);
+            }
+
             const rawLocal = (() => {
                 try { return localStorage.getItem(LOCAL_STORAGE_STATE_KEY); } catch (e) { return null; }
             })();
@@ -3116,19 +3225,18 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
                 appState.teacherCodes = Array.from(existingMap.values());
             }
 
-            await syncTeacherCodesFromRemoteJson();
-
             refreshAllUIForCurrentSubject();
             persistAppStateToLocal();
 
-            const savedSession = getSavedRememberLoginState();
-            if (savedSession && savedSession.code) {
-                const inputEl = document.getElementById("gate-code-input");
-                const rememberEl = document.getElementById("gate-remember-checkbox");
-                if (inputEl) inputEl.value = savedSession.code;
-                if (rememberEl) rememberEl.checked = true;
-                await verifyAccessGate(null, true);
-            }
+            syncTeacherCodesFromRemoteJson().then(async () => {
+                const retrySession = await getSavedRememberLoginStateAsync();
+                const gateModal = document.getElementById("access-gate-modal");
+                if (retrySession && retrySession.code && gateModal && !gateModal.classList.contains("hidden")) {
+                    const inputEl = document.getElementById("gate-code-input");
+                    if (inputEl) inputEl.value = retrySession.code;
+                    await verifyAccessGate(null, true);
+                }
+            });
         }
 
         window.addEventListener("beforeunload", () => {
