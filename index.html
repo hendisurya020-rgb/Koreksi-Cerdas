@@ -72,6 +72,11 @@
                     <p id="gate-error-msg" class="hidden mt-2 text-xs font-semibold text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2"></p>
                 </div>
 
+                <label class="flex items-center gap-2 cursor-pointer select-none">
+                    <input id="gate-remember-checkbox" type="checkbox" checked class="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600" />
+                    <span class="text-xs font-semibold text-slate-700">Ingat login di perangkat ini</span>
+                </label>
+
                 <button
                     type="submit"
                     class="w-full rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-bold text-sm py-3.5 shadow-md shadow-emerald-600/20 transition"
@@ -630,6 +635,9 @@
                 <button type="button" onclick="createNewTeacherCode()" class="w-full rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs py-2.5 shadow-sm transition">
                     + Buat Kode
                 </button>
+                <button type="button" onclick="copyCodesJsonForGithub()" class="w-full rounded-xl bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 font-bold text-xs py-2 transition">
+                    Salin JSON Kode untuk Sinkronisasi Perangkat Lain (codes.json)
+                </button>
             </div>
 
             <!-- Daftar Kode Guru Tersimpan -->
@@ -714,6 +722,10 @@
     <script>
         const ADMIN_MASTER_CODES = ["MY180991@"];
         const LOCAL_STORAGE_STATE_KEY = "mhsd_koreksicerdas_state_v1";
+        const RECAP_ARCHIVE_STORAGE_KEY = "mhsd_koreksicerdas_recap_archive_v2";
+        const TEACHER_CODES_DEDICATED_KEY = "mhsd_koreksicerdas_teacher_codes_perm_v2";
+        const REMEMBER_LOGIN_SESSION_KEY = "mhsd_koreksicerdas_remember_login_v1";
+        const REMOTE_CODES_JSON_URL = "./codes.json";
         const IDB_NAME = "mhsd_koreksicerdas_db";
         const IDB_STORE = "app_backups";
 
@@ -756,7 +768,11 @@
                 pgKeys,
                 shortKeys,
                 essayKeys,
-                results: []
+                results: [],
+                semesterResults: {
+                    "Semester 1": [],
+                    "Semester 2": []
+                }
             };
         }
 
@@ -787,8 +803,7 @@
             appState.subjects[k] = createDefaultSubjectData(k);
         });
 
-        // Isi awal 4 murid hasil pemindaian pada mata pelajaran Matematika agar langsung tersedia di Rekap Nilai
-        appState.subjects.mtk.results = [
+        const INITIAL_MTK_SAMPLE_RESULTS = [
             {
                 id: "MTK-SCAN-01",
                 name: "Ahmad Rizky Pratama",
@@ -842,9 +857,12 @@
                 score: 82.2
             }
         ];
+        appState.subjects.mtk.semesterResults["Semester 1"] = [...INITIAL_MTK_SAMPLE_RESULTS];
+        appState.subjects.mtk.results = appState.subjects.mtk.semesterResults["Semester 1"];
 
         function getDeviceFingerprint() {
-            let fp = localStorage.getItem("mhsd_device_fp");
+            let fp = "";
+            try { fp = localStorage.getItem("mhsd_device_fp") || ""; } catch (e) {}
             if (!fp) {
                 fp = "DEV-" + Math.random().toString(36).substring(2, 10).toUpperCase();
                 try { localStorage.setItem("mhsd_device_fp", fp); } catch (e) {}
@@ -868,28 +886,90 @@
             window._toastTimer = setTimeout(() => toast.classList.add("hidden"), 2800);
         }
 
+        function normalizeTeacherCodeEntry(entry) {
+            if (!entry || !entry.code) return null;
+            const code = String(entry.code).trim().toUpperCase().replace(/\s+/g, "");
+            if (!code) return null;
+            return {
+                name: String(entry.name || entry.label || "Guru").trim() || "Guru",
+                code,
+                active: entry.active !== false,
+                deviceBound: Boolean(entry.deviceBound),
+                deviceFp: entry.deviceFp ? String(entry.deviceFp) : "",
+                updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : Date.now()
+            };
+        }
+
+        function saveTeacherCodesOnly(codesList, customTimestamp) {
+            const nowTs = typeof customTimestamp === "number" ? customTimestamp : Date.now();
+            const map = new Map();
+            (Array.isArray(codesList) ? codesList : []).forEach(rawItem => {
+                const norm = normalizeTeacherCodeEntry(rawItem);
+                if (!norm) return;
+                map.set(norm.code, norm);
+            });
+            const normalizedList = Array.from(map.values());
+            appState.teacherCodes = normalizedList;
+
+            const record = {
+                codes: normalizedList,
+                updatedAt: nowTs
+            };
+
+            try {
+                localStorage.setItem(TEACHER_CODES_DEDICATED_KEY, JSON.stringify(record));
+                localStorage.setItem(LOCAL_STORAGE_STATE_KEY + "_codes", JSON.stringify(record));
+            } catch (e) {}
+
+            try {
+                const winObj = window.name && window.name.startsWith("{") ? JSON.parse(window.name) : {};
+                winObj.mhsdTeacherCodes = normalizedList;
+                winObj.codesUpdatedAt = nowTs;
+                window.name = JSON.stringify(winObj);
+            } catch (e) {}
+
+            try {
+                if (window.indexedDB) {
+                    const req = indexedDB.open(IDB_NAME, 1);
+                    req.onupgradeneeded = function (e) {
+                        const db = e.target.result;
+                        if (!db.objectStoreNames.contains(IDB_STORE)) {
+                            db.createObjectStore(IDB_STORE);
+                        }
+                    };
+                    req.onsuccess = function (e) {
+                        const db = e.target.result;
+                        const tx = db.transaction(IDB_STORE, "readwrite");
+                        tx.objectStore(IDB_STORE).put(record, "teacher_codes_backup");
+                    };
+                }
+            } catch (e) {}
+
+            return normalizedList;
+        }
+
         function syncTeacherCodesFromStorage() {
             try {
-                // Prioritaskan sumber terbaru berdasarkan timestamp agar kode yang sudah dihapus Admin tidak hidup kembali dari cadangan lama
-                let latestTimestamp = -1;
-                let latestCodes = null;
-
-                const checkCandidate = (codesArr, ts) => {
-                    if (!Array.isArray(codesArr)) return;
-                    const numericTs = typeof ts === "number" ? ts : 0;
-                    if (numericTs >= latestTimestamp) {
-                        latestTimestamp = numericTs;
-                        latestCodes = codesArr;
+                const candidates = [];
+                const pushCandidate = (arr, ts) => {
+                    if (Array.isArray(arr)) {
+                        candidates.push({ codes: arr, updatedAt: typeof ts === "number" ? ts : 0 });
                     }
                 };
+
+                const rawPerm = localStorage.getItem(TEACHER_CODES_DEDICATED_KEY);
+                if (rawPerm) {
+                    const p = JSON.parse(rawPerm);
+                    pushCandidate(p.codes, p.updatedAt || 2);
+                }
 
                 const rawCodesOnly = localStorage.getItem(LOCAL_STORAGE_STATE_KEY + "_codes");
                 if (rawCodesOnly) {
                     const parsedCodes = JSON.parse(rawCodesOnly);
                     if (Array.isArray(parsedCodes)) {
-                        checkCandidate(parsedCodes, 1);
+                        pushCandidate(parsedCodes, 1);
                     } else if (parsedCodes && Array.isArray(parsedCodes.codes)) {
-                        checkCandidate(parsedCodes.codes, parsedCodes.updatedAt || 1);
+                        pushCandidate(parsedCodes.codes, parsedCodes.updatedAt || 1);
                     }
                 }
 
@@ -897,26 +977,103 @@
                 if (rawMain) {
                     const parsedMain = JSON.parse(rawMain);
                     if (Array.isArray(parsedMain.teacherCodes)) {
-                        checkCandidate(parsedMain.teacherCodes, parsedMain.codesUpdatedAt || 0);
+                        pushCandidate(parsedMain.teacherCodes, parsedMain.codesUpdatedAt || 0);
                     }
                 }
 
                 if (window.name && window.name.startsWith("{")) {
                     const winData = JSON.parse(window.name);
                     if (Array.isArray(winData.mhsdTeacherCodes)) {
-                        checkCandidate(winData.mhsdTeacherCodes, winData.codesUpdatedAt || 0);
+                        pushCandidate(winData.mhsdTeacherCodes, winData.codesUpdatedAt || 0);
                     }
                 }
 
-                if (latestCodes !== null) {
-                    // Gabungkan tanpa menghilangkan kode aktif yang sudah tersimpan jika timestamp sama
+                if (candidates.length > 0) {
+                    candidates.sort((a, b) => a.updatedAt - b.updatedAt);
                     const mergedMap = new Map();
-                    latestCodes.forEach(item => {
-                        if (item && item.code) mergedMap.set(String(item.code).toUpperCase(), item);
+                    candidates.forEach(cand => {
+                        cand.codes.forEach(item => {
+                            const norm = normalizeTeacherCodeEntry(item);
+                            if (norm) mergedMap.set(norm.code, norm);
+                        });
                     });
-                    appState.teacherCodes = Array.from(mergedMap.values());
+                    if (mergedMap.size > 0) {
+                        appState.teacherCodes = Array.from(mergedMap.values());
+                    }
                 }
             } catch (e) {}
+        }
+
+        async function syncTeacherCodesFromRemoteJson() {
+            syncTeacherCodesFromStorage();
+            try {
+                const res = await fetch(`${REMOTE_CODES_JSON_URL}?t=${Date.now()}`, { cache: "no-store" });
+                if (!res.ok) return appState.teacherCodes;
+                const payload = await res.json();
+                const remoteList = Array.isArray(payload.codes) ? payload.codes : (Array.isArray(payload) ? payload : []);
+                if (remoteList.length > 0) {
+                    const mergedMap = new Map(appState.teacherCodes.map(c => [String(c.code).toUpperCase(), c]));
+                    remoteList.forEach(rawItem => {
+                        const norm = normalizeTeacherCodeEntry(rawItem);
+                        if (!norm) return;
+                        const existing = mergedMap.get(norm.code);
+                        if (existing) {
+                            mergedMap.set(norm.code, {
+                                ...norm,
+                                deviceBound: existing.deviceBound || norm.deviceBound,
+                                deviceFp: existing.deviceFp || norm.deviceFp
+                            });
+                        } else {
+                            mergedMap.set(norm.code, norm);
+                        }
+                    });
+                    saveTeacherCodesOnly(Array.from(mergedMap.values()));
+                }
+            } catch (e) {}
+            return appState.teacherCodes;
+        }
+
+        function copyCodesJsonForGithub() {
+            const cleanExport = {
+                codes: appState.teacherCodes.map(c => ({
+                    name: c.name,
+                    code: c.code,
+                    active: c.active !== false
+                }))
+            };
+            const jsonText = JSON.stringify(cleanExport, null, 2);
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(jsonText)
+                    .then(() => showToast("JSON kode guru disalin! Tempel ke file codes.json di GitHub"))
+                    .catch(() => prompt("Salin isi codes.json berikut:", jsonText));
+            } else {
+                prompt("Salin isi codes.json berikut:", jsonText);
+            }
+        }
+
+        function saveRememberLoginState(rawCode, shouldRemember) {
+            try {
+                if (shouldRemember && rawCode) {
+                    localStorage.setItem(REMEMBER_LOGIN_SESSION_KEY, JSON.stringify({
+                        code: String(rawCode).trim(),
+                        remember: true,
+                        savedAt: Date.now()
+                    }));
+                } else {
+                    localStorage.removeItem(REMEMBER_LOGIN_SESSION_KEY);
+                }
+            } catch (e) {}
+        }
+
+        function getSavedRememberLoginState() {
+            try {
+                const raw = localStorage.getItem(REMEMBER_LOGIN_SESSION_KEY);
+                if (!raw) return null;
+                const parsed = JSON.parse(raw);
+                return parsed && parsed.remember && parsed.code ? parsed : null;
+            } catch (e) {
+                return null;
+            }
         }
 
         function writeStateToIndexedDB(payload) {
@@ -973,56 +1130,89 @@
             return readKeyFromIndexedDB("latest_state");
         }
 
+        function ensureSubjectSemesterBuckets(subjObj, subjKey) {
+            if (!subjObj || typeof subjObj !== "object") return createDefaultSubjectData(subjKey);
+            if (!subjObj.semesterResults || typeof subjObj.semesterResults !== "object") {
+                subjObj.semesterResults = {
+                    "Semester 1": Array.isArray(subjObj.results) ? [...subjObj.results] : [],
+                    "Semester 2": []
+                };
+            }
+            if (!Array.isArray(subjObj.semesterResults["Semester 1"])) {
+                subjObj.semesterResults["Semester 1"] = Array.isArray(subjObj.results) ? [...subjObj.results] : [];
+            }
+            if (!Array.isArray(subjObj.semesterResults["Semester 2"])) {
+                subjObj.semesterResults["Semester 2"] = [];
+            }
+            const activeSem = appState.semester || "Semester 1";
+            subjObj.results = subjObj.semesterResults[activeSem];
+            return subjObj;
+        }
+
+        function buildLightweightSubjectsSnapshot() {
+            const lightSubjects = {};
+            Object.keys(SUBJECT_META).forEach(sk => {
+                const sub = ensureSubjectSemesterBuckets(appState.subjects[sk], sk);
+                const stripPreview = list => (Array.isArray(list) ? list : []).map(r => {
+                    const copy = { ...r };
+                    delete copy.previewImage;
+                    return copy;
+                });
+                const sem1Light = stripPreview(sub.semesterResults["Semester 1"]);
+                const sem2Light = stripPreview(sub.semesterResults["Semester 2"]);
+                lightSubjects[sk] = {
+                    ...sub,
+                    semesterResults: {
+                        "Semester 1": sem1Light,
+                        "Semester 2": sem2Light
+                    },
+                    results: (appState.semester === "Semester 2") ? sem2Light : sem1Light
+                };
+            });
+            return lightSubjects;
+        }
+
         function persistAppStateToLocal(customTimestamp) {
             const nowTs = typeof customTimestamp === "number" ? customTimestamp : Date.now();
+            saveTeacherCodesOnly(appState.teacherCodes, nowTs);
+            Object.keys(SUBJECT_META).forEach(sk => ensureSubjectSemesterBuckets(appState.subjects[sk], sk));
+
             const payload = {
                 currentSubject: appState.currentSubject,
                 semester: appState.semester,
                 teacherCodes: appState.teacherCodes,
                 codesUpdatedAt: nowTs,
                 teacherMeta: appState.teacherMeta,
-                subjects: appState.subjects
+                subjects: appState.subjects,
+                savedAt: nowTs
+            };
+
+            const lightSubjects = buildLightweightSubjectsSnapshot();
+            const lightPayload = {
+                ...payload,
+                subjects: lightSubjects
             };
 
             setSyncStatus("Menyimpan...", true);
             writeStateToIndexedDB(payload);
 
             try {
-                localStorage.setItem(LOCAL_STORAGE_STATE_KEY + "_codes", JSON.stringify({
-                    codes: appState.teacherCodes,
-                    updatedAt: nowTs
-                }));
+                const recapArchive = {
+                    savedAt: nowTs,
+                    subjects: {}
+                };
+                Object.keys(SUBJECT_META).forEach(sk => {
+                    recapArchive.subjects[sk] = {
+                        "Semester 1": lightSubjects[sk].semesterResults["Semester 1"],
+                        "Semester 2": lightSubjects[sk].semesterResults["Semester 2"]
+                    };
+                });
+                localStorage.setItem(RECAP_ARCHIVE_STORAGE_KEY, JSON.stringify(recapArchive));
             } catch (e) {}
 
             try {
-                const winObj = window.name && window.name.startsWith("{") ? JSON.parse(window.name) : {};
-                winObj.mhsdTeacherCodes = appState.teacherCodes;
-                winObj.codesUpdatedAt = nowTs;
-                window.name = JSON.stringify(winObj);
+                localStorage.setItem(LOCAL_STORAGE_STATE_KEY, JSON.stringify(lightPayload));
             } catch (e) {}
-
-            try {
-                localStorage.setItem(LOCAL_STORAGE_STATE_KEY, JSON.stringify(payload));
-            } catch (e) {
-                try {
-                    const lightSubjects = {};
-                    Object.keys(appState.subjects).forEach(sk => {
-                        const sub = appState.subjects[sk];
-                        lightSubjects[sk] = {
-                            ...sub,
-                            results: (sub.results || []).map(r => {
-                                const copy = { ...r };
-                                delete copy.previewImage;
-                                return copy;
-                            })
-                        };
-                    });
-                    localStorage.setItem(LOCAL_STORAGE_STATE_KEY, JSON.stringify({
-                        ...payload,
-                        subjects: lightSubjects
-                    }));
-                } catch (e2) {}
-            }
 
             clearTimeout(window._syncTimer);
             window._syncTimer = setTimeout(() => {
@@ -1030,8 +1220,38 @@
             }, 350);
         }
 
-        function applyLoadedPayload(saved) {
+        function mergeRecapRowsPreservingAll(existingList, incomingList, skipSampleWhenCustomExists = true) {
+            const map = new Map();
+            const isSampleRow = r => String(r?.id || "").startsWith("MTK-SCAN-");
+
+            const combinedRaw = [
+                ...(Array.isArray(existingList) ? existingList : []),
+                ...(Array.isArray(incomingList) ? incomingList : [])
+            ];
+
+            const hasAnyNonSample = combinedRaw.some(r => r && r.id && !isSampleRow(r));
+
+            combinedRaw.forEach(item => {
+                if (!item || !item.id) return;
+                if (skipSampleWhenCustomExists && hasAnyNonSample && isSampleRow(item)) return;
+                const prev = map.get(item.id);
+                if (prev) {
+                    map.set(item.id, {
+                        ...prev,
+                        ...item,
+                        previewImage: item.previewImage || prev.previewImage || ""
+                    });
+                } else {
+                    map.set(item.id, { ...item });
+                }
+            });
+            return Array.from(map.values());
+        }
+
+        function applyLoadedPayload(saved, options = {}) {
             if (!saved || typeof saved !== "object") return;
+            const replaceResults = Boolean(options.replaceResults);
+
             if (saved.currentSubject && SUBJECT_META[saved.currentSubject]) {
                 appState.currentSubject = saved.currentSubject;
                 const subjSel = document.getElementById("subject-selector");
@@ -1045,7 +1265,8 @@
             if (Array.isArray(saved.teacherCodes) && saved.teacherCodes.length > 0) {
                 const merged = new Map(appState.teacherCodes.map(c => [String(c.code).toUpperCase(), c]));
                 saved.teacherCodes.forEach(c => {
-                    if (c && c.code) merged.set(String(c.code).toUpperCase(), c);
+                    const norm = normalizeTeacherCodeEntry(c);
+                    if (norm) merged.set(norm.code, norm);
                 });
                 appState.teacherCodes = Array.from(merged.values());
             }
@@ -1054,13 +1275,31 @@
             }
             if (saved.subjects) {
                 Object.keys(SUBJECT_META).forEach(k => {
+                    const curSubj = ensureSubjectSemesterBuckets(appState.subjects[k], k);
                     if (saved.subjects[k]) {
-                        const existingResults = Array.isArray(appState.subjects[k]?.results) ? appState.subjects[k].results : [];
-                        const incomingResults = Array.isArray(saved.subjects[k].results) ? saved.subjects[k].results : existingResults;
+                        const inc = saved.subjects[k];
+                        const incSem1 = Array.isArray(inc.semesterResults?.["Semester 1"])
+                            ? inc.semesterResults["Semester 1"]
+                            : (Array.isArray(inc.results) ? inc.results : []);
+                        const incSem2 = Array.isArray(inc.semesterResults?.["Semester 2"])
+                            ? inc.semesterResults["Semester 2"]
+                            : [];
+
+                        const mergedSem1 = replaceResults
+                            ? [...incSem1]
+                            : mergeRecapRowsPreservingAll(curSubj.semesterResults["Semester 1"], incSem1);
+                        const mergedSem2 = replaceResults
+                            ? [...incSem2]
+                            : mergeRecapRowsPreservingAll(curSubj.semesterResults["Semester 2"], incSem2);
+
                         appState.subjects[k] = {
-                            ...createDefaultSubjectData(k),
-                            ...saved.subjects[k],
-                            results: incomingResults.length > 0 ? incomingResults : existingResults
+                            ...curSubj,
+                            ...inc,
+                            semesterResults: {
+                                "Semester 1": mergedSem1,
+                                "Semester 2": mergedSem2
+                            },
+                            results: (appState.semester === "Semester 2") ? mergedSem2 : mergedSem1
                         };
                     }
                 });
@@ -1071,7 +1310,7 @@
             if (!appState.subjects[appState.currentSubject]) {
                 appState.subjects[appState.currentSubject] = createDefaultSubjectData(appState.currentSubject);
             }
-            return appState.subjects[appState.currentSubject];
+            return ensureSubjectSemesterBuckets(appState.subjects[appState.currentSubject], appState.currentSubject);
         }
 
         function toggleGatePasswordVisibility() {
@@ -1080,16 +1319,21 @@
             inp.type = inp.type === "password" ? "text" : "password";
         }
 
-        function verifyAccessGate(event) {
+        async function verifyAccessGate(event, isAutoLogin = false) {
             if (event) event.preventDefault();
-            syncTeacherCodesFromStorage();
+            await syncTeacherCodesFromRemoteJson();
             const inputEl = document.getElementById("gate-code-input");
+            const rememberEl = document.getElementById("gate-remember-checkbox");
             const errEl = document.getElementById("gate-error-msg");
             const rawCode = (inputEl?.value || "").trim();
+            const shouldRemember = rememberEl ? rememberEl.checked : true;
+
             if (!rawCode) {
-                errEl.textContent = "Silakan masukkan Kode Akses Anda terlebih dahulu.";
-                errEl.classList.remove("hidden");
-                return;
+                if (!isAutoLogin && errEl) {
+                    errEl.textContent = "Silakan masukkan Kode Akses Anda terlebih dahulu.";
+                    errEl.classList.remove("hidden");
+                }
+                return false;
             }
 
             if (ADMIN_MASTER_CODES.includes(rawCode) || ADMIN_MASTER_CODES.includes(rawCode.toUpperCase())) {
@@ -1099,8 +1343,9 @@
                 if (roleBadge) roleBadge.textContent = "Admin Utama";
                 if (errEl) errEl.classList.add("hidden");
                 document.getElementById("access-gate-modal")?.classList.add("hidden");
-                showToast("Selamat datang, Admin Utama");
-                return;
+                saveRememberLoginState(rawCode, shouldRemember);
+                if (!isAutoLogin) showToast("Selamat datang, Admin Utama");
+                return true;
             }
 
             const upperCode = rawCode.toUpperCase();
@@ -1108,19 +1353,25 @@
             const matched = appState.teacherCodes.find(t => String(t.code).toUpperCase() === upperCode);
 
             if (!matched) {
-                errEl.textContent = "Kode Akses tidak terdaftar. Hubungi Admin Utama.";
-                errEl.classList.remove("hidden");
-                return;
+                if (!isAutoLogin && errEl) {
+                    errEl.textContent = "Kode Akses tidak terdaftar. Pastikan kode sudah dibuat Admin atau disinkronkan di codes.json.";
+                    errEl.classList.remove("hidden");
+                }
+                return false;
             }
             if (matched.active === false) {
-                errEl.textContent = "Kode Akses Anda sedang dinonaktifkan oleh Admin.";
-                errEl.classList.remove("hidden");
-                return;
+                if (!isAutoLogin && errEl) {
+                    errEl.textContent = "Kode Akses Anda sedang dinonaktifkan oleh Admin.";
+                    errEl.classList.remove("hidden");
+                }
+                return false;
             }
             if (matched.deviceBound && matched.deviceFp && matched.deviceFp !== fp) {
-                errEl.textContent = "Kode ini sudah terkunci di perangkat HP/laptop lain.";
-                errEl.classList.remove("hidden");
-                return;
+                if (!isAutoLogin && errEl) {
+                    errEl.textContent = "Kode ini sudah terkunci di perangkat HP/laptop lain.";
+                    errEl.classList.remove("hidden");
+                }
+                return false;
             }
 
             matched.deviceBound = true;
@@ -1131,34 +1382,44 @@
             if (roleBadge) roleBadge.textContent = `Guru: ${appState.activeUserLabel}`;
             if (errEl) errEl.classList.add("hidden");
             document.getElementById("access-gate-modal")?.classList.add("hidden");
+            saveRememberLoginState(upperCode, shouldRemember);
             persistAppStateToLocal();
-            showToast(`Berhasil masuk sebagai ${appState.activeUserLabel}`);
+            if (!isAutoLogin) showToast(`Berhasil masuk sebagai ${appState.activeUserLabel}`);
+            return true;
         }
 
         function lockAppScreen() {
+            persistAppStateToLocal();
+            const rememberEl = document.getElementById("gate-remember-checkbox");
+            if (rememberEl) rememberEl.checked = false;
+            saveRememberLoginState("", false);
             const inputEl = document.getElementById("gate-code-input");
             if (inputEl) inputEl.value = "";
-            document.getElementById("access-gate-modal").classList.remove("hidden");
+            document.getElementById("access-gate-modal")?.classList.remove("hidden");
         }
 
-        function openAdminCodesModal() {
+        async function openAdminCodesModal() {
             if (!appState.isAdminUnlocked) {
-                document.getElementById("admin-pin-input").value = "";
-                document.getElementById("admin-pin-modal").classList.remove("hidden");
+                const pinInp = document.getElementById("admin-pin-input");
+                if (pinInp) pinInp.value = "";
+                document.getElementById("admin-pin-modal")?.classList.remove("hidden");
                 return;
             }
+            await syncTeacherCodesFromRemoteJson();
             renderAdminTeacherCodesList();
-            document.getElementById("admin-codes-modal").classList.remove("hidden");
+            document.getElementById("admin-codes-modal")?.classList.remove("hidden");
         }
 
-        function verifyAdminPin() {
+        async function verifyAdminPin() {
             const val = (document.getElementById("admin-pin-input")?.value || "").trim();
             if (ADMIN_MASTER_CODES.includes(val) || ADMIN_MASTER_CODES.includes(val.toUpperCase())) {
                 appState.isAdminUnlocked = true;
-                document.getElementById("role-badge").textContent = "Admin Utama";
-                document.getElementById("admin-pin-modal").classList.add("hidden");
+                const roleBadge = document.getElementById("role-badge");
+                if (roleBadge) roleBadge.textContent = "Admin Utama";
+                document.getElementById("admin-pin-modal")?.classList.add("hidden");
+                await syncTeacherCodesFromRemoteJson();
                 renderAdminTeacherCodesList();
-                document.getElementById("admin-codes-modal").classList.remove("hidden");
+                document.getElementById("admin-codes-modal")?.classList.remove("hidden");
                 showToast("Mode Admin Utama dibuka");
             } else {
                 showToast("Kode Admin Utama tidak sesuai");
@@ -1167,14 +1428,15 @@
 
         function closeAdminCodesModal() {
             persistAppStateToLocal(Date.now());
-            document.getElementById("admin-codes-modal").classList.add("hidden");
+            document.getElementById("admin-codes-modal")?.classList.add("hidden");
         }
 
         function generateRandomTeacherCode() {
             const nameRaw = (document.getElementById("new-teacher-name")?.value || "GURU").trim().toUpperCase().replace(/[^A-Z]/g, "");
             const prefix = (nameRaw.slice(0, 4) || "GURU");
             const num = Math.floor(1000 + Math.random() * 9000);
-            document.getElementById("new-teacher-code").value = `${prefix}${num}`;
+            const codeInp = document.getElementById("new-teacher-code");
+            if (codeInp) codeInp.value = `${prefix}${num}`;
         }
 
         function createNewTeacherCode() {
@@ -1190,26 +1452,31 @@
             if (exists) {
                 exists.name = name;
                 exists.active = true;
+                exists.updatedAt = Date.now();
             } else {
                 appState.teacherCodes.push({
                     name,
                     code,
                     active: true,
                     deviceBound: false,
-                    deviceFp: ""
+                    deviceFp: "",
+                    updatedAt: Date.now()
                 });
             }
             if (nameEl) nameEl.value = "";
             if (codeEl) codeEl.value = "";
-            persistAppStateToLocal(Date.now());
+            const ts = Date.now();
+            saveTeacherCodesOnly(appState.teacherCodes, ts);
+            persistAppStateToLocal(ts);
             renderAdminTeacherCodesList();
-            showToast(`Kode ${code} (${name}) berhasil disimpan`);
+            showToast(`Kode ${code} (${name}) tersimpan permanen`);
         }
 
         function toggleTeacherCodeActive(idx) {
             const item = appState.teacherCodes[idx];
             if (!item) return;
             item.active = !item.active;
+            item.updatedAt = Date.now();
             persistAppStateToLocal(Date.now());
             renderAdminTeacherCodesList();
         }
@@ -1219,6 +1486,7 @@
             if (!item) return;
             item.deviceBound = false;
             item.deviceFp = "";
+            item.updatedAt = Date.now();
             persistAppStateToLocal(Date.now());
             renderAdminTeacherCodesList();
             showToast(`Perangkat untuk kode ${item.code} telah direset`);
@@ -1288,6 +1556,7 @@
         function handleSubjectChange() {
             const sel = document.getElementById("subject-selector");
             if (!sel) return;
+            persistAppStateToLocal();
             appState.currentSubject = sel.value;
             appState.pendingScan = null;
             document.getElementById("scan-active-result")?.classList.add("hidden");
@@ -1299,6 +1568,7 @@
         function handleSemesterChange() {
             const sel = document.getElementById("semester-selector");
             if (!sel) return;
+            persistAppStateToLocal();
             appState.semester = sel.value;
             refreshAllUIForCurrentSubject();
             persistAppStateToLocal();
@@ -1465,7 +1735,6 @@
             showToast("Konfigurasi kunci, bobot & KKM mapel tersimpan");
         }
 
-        // Pemindaian Foto Kunci Jawaban (Gemini Vision + Cadangan OCR Lokal)
         async function fileToNormalizedBase64(file) {
             const bitmap = await createImageBitmap(file);
             const maxDim = 1600;
@@ -1599,16 +1868,16 @@ Aturan penting:
             const previewImg = document.getElementById("key-ocr-preview-img");
             const chipsBox = document.getElementById("key-ocr-summary-chips");
 
-            statusBox.classList.remove("hidden");
-            chipsBox.classList.add("hidden");
-            statusText.textContent = "Memproses & memindai foto lembar kunci...";
-            progressBadge.textContent = "20%";
+            statusBox?.classList.remove("hidden");
+            chipsBox?.classList.add("hidden");
+            if (statusText) statusText.textContent = "Memproses & memindai foto lembar kunci...";
+            if (progressBadge) progressBadge.textContent = "20%";
 
             try {
                 const dataUrl = await fileToNormalizedBase64(file);
-                previewImg.src = dataUrl;
-                previewWrap.classList.remove("hidden");
-                progressBadge.textContent = "45%";
+                if (previewImg) previewImg.src = dataUrl;
+                previewWrap?.classList.remove("hidden");
+                if (progressBadge) progressBadge.textContent = "45%";
 
                 const subj = getCurrentSubjectData();
                 let extracted = null;
@@ -1619,7 +1888,7 @@ Aturan penting:
                     if (window.Tesseract) {
                         const res = await Tesseract.recognize(dataUrl, "ind+eng", {
                             logger: m => {
-                                if (m.status === "recognizing text" && typeof m.progress === "number") {
+                                if (m.status === "recognizing text" && typeof m.progress === "number" && progressBadge) {
                                     progressBadge.textContent = `${Math.min(95, Math.round(45 + m.progress * 50))}%`;
                                 }
                             }
@@ -1666,30 +1935,31 @@ Aturan penting:
                     });
                 }
 
-                progressBadge.textContent = "100%";
+                if (progressBadge) progressBadge.textContent = "100%";
                 refreshAllUIForCurrentSubject();
                 persistAppStateToLocal();
 
-                chipsBox.innerHTML = `
-                    <span class="rounded-lg bg-blue-50 border border-blue-200 text-blue-700 px-2 py-0.5 text-[11px] font-bold">PG Masuk: ${pgApplied}</span>
-                    <span class="rounded-lg bg-purple-50 border border-purple-200 text-purple-700 px-2 py-0.5 text-[11px] font-bold">Isian Masuk: ${shortApplied}</span>
-                    <span class="rounded-lg bg-amber-50 border border-amber-200 text-amber-700 px-2 py-0.5 text-[11px] font-bold">Essay Masuk: ${essayApplied}</span>
-                `;
-                chipsBox.classList.remove("hidden");
+                if (chipsBox) {
+                    chipsBox.innerHTML = `
+                        <span class="rounded-lg bg-blue-50 border border-blue-200 text-blue-700 px-2 py-0.5 text-[11px] font-bold">PG Masuk: ${pgApplied}</span>
+                        <span class="rounded-lg bg-purple-50 border border-purple-200 text-purple-700 px-2 py-0.5 text-[11px] font-bold">Isian Masuk: ${shortApplied}</span>
+                        <span class="rounded-lg bg-amber-50 border border-amber-200 text-amber-700 px-2 py-0.5 text-[11px] font-bold">Essay Masuk: ${essayApplied}</span>
+                    `;
+                    chipsBox.classList.remove("hidden");
+                }
 
                 if (pgApplied + shortApplied + essayApplied > 0) {
-                    statusText.textContent = "Kunci jawaban berhasil dipindai & dimasukkan ke kolom kunci!";
+                    if (statusText) statusText.textContent = "Kunci jawaban berhasil dipindai & dimasukkan ke kolom kunci!";
                     showToast(`Berhasil mengisi ${pgApplied} PG, ${shortApplied} Isian, ${essayApplied} Essay`);
                 } else {
-                    statusText.textContent = "Foto terbaca, silakan periksa pencahayaan atau isi kunci secara manual di bawah.";
+                    if (statusText) statusText.textContent = "Foto terbaca, silakan periksa pencahayaan atau isi kunci secara manual di bawah.";
                 }
             } catch (err) {
-                progressBadge.textContent = "Gagal";
-                statusText.textContent = "Gagal membaca foto kunci. Pastikan foto terang dan tidak buram.";
+                if (progressBadge) progressBadge.textContent = "Gagal";
+                if (statusText) statusText.textContent = "Gagal membaca foto kunci. Pastikan foto terang dan tidak buram.";
             }
         }
 
-        // Pemindaian Lembar Jawaban Murid
         function extractStudentIdentityFromOcrText(text) {
             let studentName = "";
             let studentClass = "";
@@ -1990,18 +2260,20 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
 
         function showPendingScanResult(evalObj) {
             appState.pendingScan = evalObj;
-            document.getElementById("scan-empty-state").classList.add("hidden");
-            document.getElementById("scan-active-result").classList.remove("hidden");
+            document.getElementById("scan-empty-state")?.classList.add("hidden");
+            document.getElementById("scan-active-result")?.classList.remove("hidden");
 
-            document.getElementById("scanned-student-name").value = evalObj.studentName;
-            document.getElementById("scanned-student-class").value = evalObj.studentClass;
+            const nameInp = document.getElementById("scanned-student-name");
+            const classInp = document.getElementById("scanned-student-class");
+            if (nameInp) nameInp.value = evalObj.studentName;
+            if (classInp) classInp.value = evalObj.studentClass;
 
             const imgWrap = document.getElementById("scanned-preview-image-wrap");
             const imgEl = document.getElementById("scanned-preview-image");
-            if (evalObj.previewImage) {
+            if (evalObj.previewImage && imgEl && imgWrap) {
                 imgEl.src = evalObj.previewImage;
                 imgWrap.classList.remove("hidden");
-            } else {
+            } else if (imgWrap) {
                 imgWrap.classList.add("hidden");
             }
 
@@ -2019,14 +2291,14 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
             const overlayStatus = document.getElementById("scanner-overlay-status-text");
             const overlayPct = document.getElementById("scanner-overlay-percent");
 
-            overlay.classList.remove("hidden");
-            overlayPct.textContent = "20%";
-            overlayStatus.textContent = "Memindai kertas, membaca Nama, Kelas & jawaban murid...";
+            overlay?.classList.remove("hidden");
+            if (overlayPct) overlayPct.textContent = "20%";
+            if (overlayStatus) overlayStatus.textContent = "Memindai kertas, membaca Nama, Kelas & jawaban murid...";
 
             try {
                 const dataUrl = await fileToNormalizedBase64(file);
-                overlayImg.src = dataUrl;
-                overlayPct.textContent = "50%";
+                if (overlayImg) overlayImg.src = dataUrl;
+                if (overlayPct) overlayPct.textContent = "50%";
 
                 const subj = getCurrentSubjectData();
                 let detected = null;
@@ -2037,7 +2309,7 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
                     if (window.Tesseract) {
                         const res = await Tesseract.recognize(dataUrl, "ind+eng", {
                             logger: m => {
-                                if (m.status === "recognizing text" && typeof m.progress === "number") {
+                                if (m.status === "recognizing text" && typeof m.progress === "number" && overlayPct) {
                                     overlayPct.textContent = `${Math.min(95, Math.round(50 + m.progress * 45))}%`;
                                 }
                             }
@@ -2055,15 +2327,15 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
                     }
                 }
 
-                overlayPct.textContent = "100%";
-                overlayStatus.textContent = "Pemindaian selesai!";
-                setTimeout(() => overlay.classList.add("hidden"), 450);
+                if (overlayPct) overlayPct.textContent = "100%";
+                if (overlayStatus) overlayStatus.textContent = "Pemindaian selesai!";
+                setTimeout(() => overlay?.classList.add("hidden"), 450);
 
                 const evalObj = buildEvaluationFromDetected(detected || {}, subj, dataUrl);
                 showPendingScanResult(evalObj);
                 showToast("Lembar jawaban murid selesai dipindai");
             } catch (err) {
-                overlay.classList.add("hidden");
+                overlay?.classList.add("hidden");
                 showToast("Gagal memindai lembar jawaban, coba foto ulang dengan cahaya cukup");
             }
         }
@@ -2099,8 +2371,8 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
 
         function resetCurrentScan() {
             appState.pendingScan = null;
-            document.getElementById("scan-active-result").classList.add("hidden");
-            document.getElementById("scan-empty-state").classList.remove("hidden");
+            document.getElementById("scan-active-result")?.classList.add("hidden");
+            document.getElementById("scan-empty-state")?.classList.remove("hidden");
         }
 
         function saveScannedResultToRecap() {
@@ -2130,16 +2402,18 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
                 previewImage: scan.previewImage || ""
             };
 
+            const activeBucket = subj.semesterResults[appState.semester];
             if (scan.editingId) {
-                const existingIdx = subj.results.findIndex(r => r.id === scan.editingId);
+                const existingIdx = activeBucket.findIndex(r => r.id === scan.editingId);
                 if (existingIdx >= 0) {
-                    subj.results[existingIdx] = record;
+                    activeBucket[existingIdx] = record;
                 } else {
-                    subj.results.push(record);
+                    activeBucket.push(record);
                 }
             } else {
-                subj.results.push(record);
+                activeBucket.push(record);
             }
+            subj.results = activeBucket;
 
             resetCurrentScan();
             refreshAllUIForCurrentSubject();
@@ -2148,7 +2422,6 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
             showToast(`Nilai ${nameVal} berhasil disimpan ke Rekap`);
         }
 
-        // Rekap Nilai, Filter, Edit & Hapus
         function setRecapFilter(filterType) {
             appState.recapFilter = filterType;
             ["all", "passed", "remedial"].forEach(f => {
@@ -2247,7 +2520,7 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
             document.getElementById("edit-recap-class").value = row.className || "";
             document.getElementById("edit-recap-raw").value = Number(row.rawScore ?? row.score).toFixed(1);
             document.getElementById("edit-recap-final").value = Number(row.score).toFixed(1);
-            document.getElementById("edit-recap-modal").classList.remove("hidden");
+            document.getElementById("edit-recap-modal")?.classList.remove("hidden");
         }
 
         function syncEditRecapScoreInput() {
@@ -2259,19 +2532,19 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
         }
 
         function closeEditRecapModal() {
-            document.getElementById("edit-recap-modal").classList.add("hidden");
+            document.getElementById("edit-recap-modal")?.classList.add("hidden");
         }
 
         function saveEditRecapModal() {
-            const id = document.getElementById("edit-recap-id").value;
+            const id = document.getElementById("edit-recap-id")?.value;
             const subj = getCurrentSubjectData();
             const row = subj.results.find(r => r.id === id);
             if (!row) return;
 
-            row.name = (document.getElementById("edit-recap-name").value || "").trim() || row.name;
-            row.className = (document.getElementById("edit-recap-class").value || "").trim() || row.className;
-            row.rawScore = Math.max(0, Math.min(100, Number(document.getElementById("edit-recap-raw").value || 0)));
-            row.score = Math.max(0, Math.min(100, Number(document.getElementById("edit-recap-final").value || 0)));
+            row.name = (document.getElementById("edit-recap-name")?.value || "").trim() || row.name;
+            row.className = (document.getElementById("edit-recap-class")?.value || "").trim() || row.className;
+            row.rawScore = Math.max(0, Math.min(100, Number(document.getElementById("edit-recap-raw")?.value || 0)));
+            row.score = Math.max(0, Math.min(100, Number(document.getElementById("edit-recap-final")?.value || 0)));
 
             closeEditRecapModal();
             renderRecapTable();
@@ -2281,16 +2554,17 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
 
         function deleteRecapRow(rowId) {
             const subj = getCurrentSubjectData();
-            const idx = subj.results.findIndex(r => r.id === rowId);
+            const activeBucket = subj.semesterResults[appState.semester];
+            const idx = activeBucket.findIndex(r => r.id === rowId);
             if (idx === -1) return;
-            const removedName = subj.results[idx].name;
-            subj.results.splice(idx, 1);
+            const removedName = activeBucket[idx].name;
+            activeBucket.splice(idx, 1);
+            subj.results = activeBucket;
             renderRecapTable();
             persistAppStateToLocal();
             showToast(`Data ${removedName} dihapus dari rekap`);
         }
 
-        // Cadangkan, Pulihkan, Ekspor CSV/Excel & Cetak PDF Lengkap (PG, Isian, Essay, Tuntas/Remedial)
         function backupDataJson() {
             const payload = {
                 app: "KoreksiCerdas",
@@ -2330,14 +2604,13 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
                     const text = String(e.target?.result || "").replace(/^\uFEFF/, "").trim();
                     if (text.startsWith("{")) {
                         const parsed = JSON.parse(text);
-                        applyLoadedPayload(parsed);
+                        applyLoadedPayload(parsed, { replaceResults: true });
                         refreshAllUIForCurrentSubject();
                         persistAppStateToLocal(Date.now());
                         showToast("Seluruh data cadangan berhasil dipulihkan");
                         return;
                     }
 
-                    // Dukungan pemulihan dari file CSV / Excel
                     const lines = text.split(/\r?\n/).filter(l => l.trim());
                     const delimiter = (lines[0] || "").includes(";") ? ";" : ",";
                     const subj = getCurrentSubjectData();
@@ -2359,7 +2632,7 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
                             const finalScore = Number(cols[7] ?? cols[4] ?? rawScore);
 
                             if (name) {
-                                subj.results.push({
+                                subj.semesterResults[appState.semester].push({
                                     id: "RESTORE-" + Date.now() + "-" + i,
                                     name,
                                     className,
@@ -2372,6 +2645,7 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
                                     rawScore,
                                     score: finalScore
                                 });
+                                subj.results = subj.semesterResults[appState.semester];
                                 restoredCount++;
                             }
                         }
@@ -2578,34 +2852,69 @@ Periksa Pilihan Ganda nomor 1-${subj.pgCount}, Isian nomor 1-${subj.shortCount},
                 } catch (e) {}
             }
 
+            try {
+                const rawArchive = localStorage.getItem(RECAP_ARCHIVE_STORAGE_KEY);
+                if (rawArchive) {
+                    const parsedArchive = JSON.parse(rawArchive);
+                    if (parsedArchive && parsedArchive.subjects) {
+                        Object.keys(SUBJECT_META).forEach(sk => {
+                            const sub = ensureSubjectSemesterBuckets(appState.subjects[sk], sk);
+                            const arcSub = parsedArchive.subjects[sk];
+                            if (arcSub) {
+                                sub.semesterResults["Semester 1"] = mergeRecapRowsPreservingAll(
+                                    sub.semesterResults["Semester 1"],
+                                    arcSub["Semester 1"] || []
+                                );
+                                sub.semesterResults["Semester 2"] = mergeRecapRowsPreservingAll(
+                                    sub.semesterResults["Semester 2"],
+                                    arcSub["Semester 2"] || []
+                                );
+                                sub.results = sub.semesterResults[appState.semester];
+                            }
+                        });
+                    }
+                }
+            } catch (e) {}
+
             const idbSaved = await readStateFromIndexedDB();
             const idbCodesBackup = await readKeyFromIndexedDB("teacher_codes_backup");
 
             if (idbSaved && idbSaved.subjects) {
-                const localHasAnyResults = Object.values(appState.subjects).some(
-                    s => Array.isArray(s.results) && s.results.some(r => !String(r.id || "").startsWith("MTK-SCAN-"))
-                );
-                const idbHasCustomResults = Object.values(idbSaved.subjects).some(
-                    s => Array.isArray(s.results) && s.results.some(r => !String(r.id || "").startsWith("MTK-SCAN-"))
-                );
-                if (!localHasAnyResults && idbHasCustomResults) {
-                    applyLoadedPayload(idbSaved);
-                }
+                applyLoadedPayload({
+                    subjects: idbSaved.subjects,
+                    teacherMeta: idbSaved.teacherMeta
+                });
             }
 
             if (idbCodesBackup && Array.isArray(idbCodesBackup.codes) && idbCodesBackup.codes.length > 0) {
                 const existingMap = new Map(appState.teacherCodes.map(c => [String(c.code).toUpperCase(), c]));
                 idbCodesBackup.codes.forEach(c => {
-                    if (c && c.code && !existingMap.has(String(c.code).toUpperCase())) {
-                        existingMap.set(String(c.code).toUpperCase(), c);
+                    const norm = normalizeTeacherCodeEntry(c);
+                    if (norm && !existingMap.has(norm.code)) {
+                        existingMap.set(norm.code, norm);
                     }
                 });
                 appState.teacherCodes = Array.from(existingMap.values());
             }
 
+            await syncTeacherCodesFromRemoteJson();
+
             refreshAllUIForCurrentSubject();
             persistAppStateToLocal();
+
+            const savedSession = getSavedRememberLoginState();
+            if (savedSession && savedSession.code) {
+                const inputEl = document.getElementById("gate-code-input");
+                const rememberEl = document.getElementById("gate-remember-checkbox");
+                if (inputEl) inputEl.value = savedSession.code;
+                if (rememberEl) rememberEl.checked = true;
+                await verifyAccessGate(null, true);
+            }
         }
+
+        window.addEventListener("beforeunload", () => {
+            persistAppStateToLocal();
+        });
 
         window.addEventListener("DOMContentLoaded", initAppData);
     </script>
